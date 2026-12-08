@@ -10,11 +10,15 @@
 #include <math.h>
 #include "odrive.h"
 #include "DJI_C610.h"
+#include "P630.h"
 
-/* ================= CAN1：两颗 P630（驱动 M2006）角度环，CH[1] 控 =================
- * P630 用"**C620 兼容协议**"：0x200/0x1FF 标准帧、电流 ±16384（±20A）、反馈 0x200+ID、
- * 角度 0~8191、转速 RPM —— 和 DJI_C620 驱动完全一致，所以这里直接用 C620 驱动。
- * （不要用 C610 驱动：C610 是 ±10000=±10A，量纲差 1.64 倍）
+/* ================= CAN1：两颗 P630（驱动 M2006-P36）电流环，CH[1] 当开关 =================
+ * 驱动在 bsp/uper/P630.c（移植自参考工程 D:\赵\P630），本处只用 RAW 电流模式：
+ *   - C620 兼容协议：0x1FF 帧（ID 5、6），电流 ±16384 = ±20A，反馈 0x200+ID
+ *   - CH[1] 当"转/不转"的开关：拨到设定的一侧 → 以固定电流 P630_CURRENT_A 转；
+ *     另一侧/中位 → 电流 0（自由滑行，不是刹车）
+ *   - 只保留超时保护（100ms 没反馈 → 电流 0）和电流限幅，不再跑速度环/位置环
+ *   - 驱动里的速度环/位置环/堵转回零代码都保留，以后要切回闭环改模式即可
  *
  * ID 用 5、6（1~4 是底盘四个 3508 的 0x200 帧，会串电流）
  * P630_ENABLE = 0：完全不碰（不初始化/不解析/不发送） */
@@ -22,8 +26,10 @@
 #define P630_NUM               2
 #define P630_CH                CH[1]
 #define P630_ID_BASE           5u         // 第一颗 5、第二颗 6
-#define P630_ANGLE_MAX_DEG     90.0f      // 满舵对应角度（±90°）
+#define P630_CURRENT_A         4.0f       // 旋转时的电流（A），上限 P630_CURRENT_MAX_A
 #define P630_CURRENT_MAX_A     5.0f       // ★ 单颗最大电流 5A（M2006；= 4096 原始值）
+#define P630_RUN_ACTIVE_HIGH   1          // 1 = CH[1] 拨到高位转；0 = 拨到低位转
+#define P630_RUN_THRESH        1250u      // CH[1] 判定阈值（SBUS 200~1800，中位 1000）
 #define P630_DIR1              (-1)       // +1 正常 / -1 反向
 #define P630_DIR2              (+1)
 
@@ -32,8 +38,7 @@
 /* 底盘四轮（3508/C620，CAN1 0x200 帧）开关：1 = 正常发 */
 #define CHASSIS_WHEEL_ENABLE   1
 
-DJI_C620_HandleTypeDef p630[P630_NUM];                                  // 两颗 P630（ID 5、6）
-static DJI_C620_HandleTypeDef *s_p630_grp[4] = {NULL, NULL, NULL, NULL}; // 0x1FF 组（5~8 槽位）
+P630_HandleTypeDef p630[P630_NUM];                                  // 两颗 P630（ID 5、6）
 static const int8_t s_p630_dir[P630_NUM] = {P630_DIR1, P630_DIR2};
 
 volatile uint32_t g_unitree_loop_cnt;   /* 宇树任务心跳（每圈 +1） */
@@ -57,6 +62,9 @@ uint32_t wait_tick = 0;
 // 单 3508 测试句柄（方案A：C620 电调直连，挂 hfdcan2）
 DJI_C620_HandleTypeDef test_3508;
 
+/* DM1 的速度上限（rad/s）：CH7=-100 要顶到 +90°，负载大时 1 rad/s 出不了足够力矩 */
+#define DM1_SPEED_RADPS        4.0f
+
 /* ===== 达妙 DM4310：3 个句柄（CAN_ID 1/2/3），总线由 config.h 的 DM_FDCAN_IS_CAN3 选 ===== */
 DM4310_HandleTypeDef dm4310_motor[DM_MOTOR_NUM];
 
@@ -67,6 +75,7 @@ volatile float g_dm_kp[DM_MOTOR_NUM];
 volatile float g_dm_kd[DM_MOTOR_NUM];
 
 static uint8_t s_dm_ready[DM_MOTOR_NUM];   /* 1 = 上电位置已锁存 */
+static uint8_t s_dm1_safety_trip;  /* 1 = DM1 偏零位超限，已失能锁定 */
 static float   s_dm_base[DM_MOTOR_NUM];    /* 上电位置（rad），两档选位的基准 */
 static uint8_t s_dm_user_target[DM_MOTOR_NUM];  /* 1 = 用户已经设过目标（上电锁存不再覆盖） */
 static float   s_dm_user_angle[DM_MOTOR_NUM];   /* 用户给的角度（相对上电位置或绝对角，看 DM_POS_RELATIVE_TO_BOOT） */
@@ -99,6 +108,7 @@ void DM_Motors_Init(void)
 
 		g_dm_target[i] = 0.0f;
 		g_dm_speed[i]  = 1.0f;      /* 位置速度模式的 v_des：1 rad/s */
+		if (i == 0u) { g_dm_speed[i] = DM1_SPEED_RADPS; }  /* DM1 顶 90° 负载时给更大速度环误差 */
 		g_dm_kp[i]     = DM_POS_KP;
 		g_dm_kd[i]     = DM_POS_KD;
 		s_dm_ready[i]  = 0u;
@@ -111,6 +121,9 @@ void DM_Motors_Init(void)
 #elif (DM_FORCE_MODE == 2u)
 		DM4310_ForceMode(&dm4310_motor[i], eDM4310_ANGLE_OMEGA);
 #else
+		/* 纯速度模式 + 软件位置环（0x100+ID 帧；这颗驱动器把该帧当速度执行）。
+		 * 注：曾试过把 DM1 改成位置-速度帧直接发目标角，实机跑到限位/飞车触发
+		 * 驱动器过流红灯，已回退。 */
 		DM4310_ForceMode(&dm4310_motor[i], eDM4310_OMEGA);
 		/* 这颗驱动器对 0x100+ID 的速度帧生效（手册写 0x200），这里按实测覆盖 */
 		dm4310_motor[i].tx_id = (uint16_t)(DM_VEL_ID_OFFSET + ids[i]);
@@ -225,15 +238,24 @@ static const HI14_RateTypeDef hi14_rates[] =
 
 #define HI14_RATE_SCAN   0   // 1=波特率自动扫描；0=固定用 MX_FDCAN3_Init 设的速率（500k）
 
-/* 是否用 HI14 IMU 航向给底盘做"锁头"（yaw 环）：
- *   0 = 不启用 —— 完全保持原来的驾驶手感（遥控器直接给平移+旋转）
- *   1 = 启用   —— 上电时锁定当前朝向，之后 pid_w 维持航向，遥控器只管平移 */
+/* 是否用 IMU 航向给底盘做"锁头"（yaw 环）：
+ *   1 = 启用（当前选择）—— 松手后锁定当时朝向，pid_w 维持航向；
+ *                          平移（前进/后退/左移/右移）都由锁头保持同一朝向
+ *   0 = 不启用 —— 纯开环，遥控器直接给平移+旋转，不做航向闭环
+ * 锁头与平移方向无关：不管摇杆往哪个方向推，环里都只盯 heading 误差，
+ * 所以前后左右都能保持航向。CH[3] 本身仍然是纯开环旋转（见下面 YAW_ROTATE_SCALE）。 */
 #define CHASSIS_YAW_HOLD   1
-/* 符号：陀螺仪驱动的航向已经在 bsp 层统一成"逆时针为正"（与原 MINS500 一致），
- * 所以这里用 +1，yaw 环和坐标变换同时正确。
- * 换接法（CAN ↔ 485）后如果发现"锁头越锁越转"，先把驱动里的 HI14485_YAW_SIGN
- * （或 gyro_HI14.c 里的取负）改对，这里不要动。 */
+/* 符号：仅在 CHASSIS_YAW_HOLD=1 时用。
+ * 陀螺仪驱动的航向已经在 bsp 层统一成"逆时针为正"（与原 MINS500 一致），
+ * 但锁头环的反馈方向还取决于 Vw→车体旋转的实际方向，所以最终用
+ * App_SBUS_Chassis 里的 s_yaw_dir：
+ *   YAW_DIR_FIXED = 0     → 由闭环自己判定（误差越纠越大才翻方向，最多 2 次）；
+ *   YAW_DIR_FIXED = +1/-1 → 固定方向，不再自动翻。
+ * 这个方向与 CH[3] 手动旋转无关：CH[3] 永远纯开环，不会改 s_yaw_dir。
+ * 初始方向 -1 是本车 485 接法的实测方向（原来按 +1 会"越锁越转"）；
+ * 只有 YAW_DIR_FIXED=0 时，闭环还允许在"误差越纠越大"时兜底再翻（最多 2 次）。 */
 #define CHASSIS_YAW_SIGN   (+1.0f)
+#define YAW_DIR_FIXED      0
 
 /* yaw 环整定开关：1 = 目标航向在 ±YAW_TUNE_STEP_DEG 之间方波切换（阶跃测试），
  *                 同时把 target/actual/err/Vw/gyroZ 以 50Hz 从串口输出，供采数拟合；
@@ -242,13 +264,14 @@ static const HI14_RateTypeDef hi14_rates[] =
 #define YAW_TUNE_STEP_DEG   20.0f    // 方波幅值（±20°，车会来回转，注意留空间）
 #define YAW_TUNE_HALF_MS    3000u    // 半周期 3s（留出足够时间看完整阶跃响应）
 
-/* 顺逆旋转：遥控器 CH[3] 拨杆
+/* 顺逆旋转：遥控器 CH[3] 拨杆，纯开环
  *   拨离中位 → 开环旋转（不用陀螺仪、不做锁头），方向由拨杆方向决定
- *   拨回中位 → 自动锁在"当时"的朝向（基准跟随当前朝向，不会弹回原来的角度）
+ *   拨回中位 → 锁头接管，锁在松手时的朝向（锁头开着时）
  * YAW_ROTATE_SCALE = 满杆旋转量的缩放，1.0 = 保持原有手感（不额外限制）。 */
 #define YAW_ROTATE_SCALE    1.0f
 
-/* yaw 环遥测（类型声明在 fdcan_it.h，供 app/chassis_control.c 打印） */
+/* yaw 环遥测（类型声明在 fdcan_it.h，供 app/chassis_control.c 打印）。
+ * CHASSIS_YAW_HOLD=1 时由 App_SBUS_Chassis 每周期填写；=0 时那行 Y 恒为 0。 */
 YawTel_TypeDef yaw_tel = {0};
 
 /* 底盘速度来源：小电脑（上位机）通过雷达包下发的 vx/vy/wz
@@ -333,7 +356,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 			uint8_t k;
 			for (k = 0u; k < P630_NUM; k++)
 			{
-				DJI_C620_GetFeedback(&p630[k], &rx_header, rx_data);
+				P630_RxCallback(&p630[k], rx_header.Identifier, rx_data);
 			}
 		}
 #endif
@@ -676,16 +699,19 @@ void Chassis_C620_Init(void)
 	DJI_C620_Init(&wheelRB, &hfdcan1, 3);
 	DJI_C620_Init(&wheelLB, &hfdcan1, 4);
 
-	/* CAN1 上的两颗 P630（驱动 M2006，ID 5、6，CH[1] 控角度环）—— C620 兼容协议 */
+	/* CAN1 上的两颗 P630（驱动 M2006-P36，ID 5、6，CH[1] 控位置）—— P630 驱动 */
 #if P630_ENABLE
 	{
 		uint8_t k;
 		for (k = 0u; k < P630_NUM; k++)
 		{
-			DJI_C620_AngleModeInit(&p630[k], &hfdcan1, (uint8_t)(P630_ID_BASE + k));   // ID 5、6
-			DJI_C620_SetDir(&p630[k], s_p630_dir[k]);
-			DJI_C620_SetCurrentMaxAmp(&p630[k], P630_CURRENT_MAX_A);                   // 电流上限 5A
-			s_p630_grp[k] = &p630[k];
+			P630_Init(&p630[k], &hfdcan1, (uint8_t)(P630_ID_BASE + k));   // ID 5、6
+			P630_SetDir(&p630[k], s_p630_dir[k]);
+			P630_SetCtrlPeriod(&p630[k], 0.010f);                         // 2ms × 5
+			P630_SetCurrentLimitAmp(&p630[k], P630_CURRENT_MAX_A);         // 电流上限 5A
+			P630_SetRawCurrent(&p630[k], 0);                              // 上电电流 0
+			P630_SetMode(&p630[k], P630_MODE_RAW);                        // 纯电流环
+			P630_Enable(&p630[k], 1);
 		}
 	}
 #endif
@@ -985,10 +1011,10 @@ void Arm3508_SetZero(uint8_t idx)
  * 阈值 800/1200（中间区保持，带滞回）；方向/角度不对就改下面的数 */
 #define ARM_POS_5_HIGH       (-85.0f)    // CH[8] 高位 → ID 5
 #define ARM_POS_6_HIGH       (-72.0f)    // CH[8] 高位 → ID 6（和 5 分开，可单独改）
-#define ARM_POS_1_HIGH        400.0f
-#define ARM_POS_2_HIGH       (-400.0f)
-#define ARM_POS_3_HIGH        400.0f
-#define ARM_POS_4_HIGH       (-400.0f)
+#define ARM_POS_1_HIGH        250.0f
+#define ARM_POS_2_HIGH       (-250.0f)
+#define ARM_POS_3_HIGH        250.0f
+#define ARM_POS_4_HIGH       (-250.0f)
 
 /**
  * @brief 两档开关 → 边沿触发（低位/高位切换时返回 1，其余返回 0）
@@ -1172,6 +1198,60 @@ static float SBUS_Axis(uint16_t value)
 	return ((float)((int32_t)value - SBUS_AXIS_CENTER) / 800.0f) * CHASSIS_INPUT_MAX;
 }
 
+/* ===== CH5 开关量 → PC14 / PE9 =====
+ *   第 5 通道（SBUS 第 5 路 = CH[4]），舵量按 -100~+100% 算：
+ *     CH5 > +25%  → PC14 高电平，PE9 高电平
+ *     CH5 < -25%  → PC14 低电平，PE9 高电平
+ *     -25%~+25%   → PC14 / PE9 都拉低（中位不动作）
+ *   SBUS 丢信号/超过 100ms 没新帧 → PC14 / PE9 都拉低（安全默认）。
+ *
+ *   PC14、PE9 都已在 MX_GPIO_Init() 里配置为推挽输出。
+ *   阈值和极性改上面的宏即可。
+ */
+#define CH5_OUT_CH            CH[4]
+#define CH5_OUT_THRESHOLD     25.0f      /* ±25% */
+#define CH5_OUT_TIMEOUT_MS    100u
+
+/** @brief 第 5 路舵量 → -100~+100（%），两端限幅。 */
+static float CH5_Percent(void)
+{
+	int32_t v = (int32_t)CH5_OUT_CH;
+
+	if (v < 200)  { v = 200; }
+	if (v > 1800) { v = 1800; }
+
+	return ((float)(v - 1000) / 800.0f) * 100.0f;
+}
+
+/** @brief CH5 → PC14 / PE9（App_SBUS_Chassis 里每 2ms 调一次）。 */
+static void CH5_UpdateOutputs(void)
+{
+	float pct = 0.0f;
+	uint8_t pc14 = 0u;
+	uint8_t pe9  = 0u;
+
+	if ((sbus_failsafe_status == 0u) &&
+	    ((HAL_GetTick() - sbus_last_tick) <= CH5_OUT_TIMEOUT_MS))
+	{
+		pct = CH5_Percent();
+	}
+
+	if (pct > CH5_OUT_THRESHOLD)
+	{
+		pc14 = 1u;
+		pe9  = 1u;
+	}
+	else if (pct < -CH5_OUT_THRESHOLD)
+	{
+		pc14 = 0u;
+		pe9  = 1u;
+	}
+	/* 中位/丢信号：都保持低电平（上面已清零） */
+
+	HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, (pc14 != 0u) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOE, GPIO_PIN_9,  (pe9  != 0u) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
 /**
  * @brief 小电脑下发的速度做一层保护：NaN 归零、超出摇杆量程则限幅
  * @note  单位与遥控器输入板子的一致（±CHASSIS_INPUT_MAX），所以不用再换算
@@ -1202,6 +1282,13 @@ void App_SBUS_Chassis(void *argument)
 #if CHASSIS_YAW_HOLD
 	static uint8_t s_yaw_ready = 0;   // IMU 航向可用后才开 yaw 环
 	static float   s_yaw_base  = 0.0f;   // 上电锁定的基准朝向
+	static float   s_yaw_dir   = (YAW_DIR_FIXED != 0) ? (float)(YAW_DIR_FIXED) : (-1.0f);
+	                                // 锁头方向：+1 = 正 Vw 让 heading 增大；只由闭环自身判定，与 CH[3] 无关
+	static float   s_head_last = 0.0f;  // 反馈卡死保护：上一次的航向
+	static uint32_t s_head_tick = 0u;   // 反馈卡死保护：航向上次变化时刻
+	static float   s_dir_err   = 0.0f;  // 方向兜底翻转：上次抽查的 |误差|（度）
+	static uint32_t s_dir_tick = 0u;    // 方向兜底翻转：上次抽查时刻
+	static uint8_t  s_dir_flips = 0u;   // 方向兜底翻转：已翻次数（一个上电周期最多 2 次）
 #if YAW_TUNE
 	static uint32_t s_tune_tick = 0;
 	static uint8_t  s_tune_sign = 0;
@@ -1217,6 +1304,9 @@ void App_SBUS_Chassis(void *argument)
 		float ch3_axis      = SBUS_Axis(CH[3]);
 		uint8_t yaw_hold_on = 0u;   // 本周期是否开 yaw 锁头环（旋转时强制关掉）
 		uint8_t nuc_online  = 0u;   // 小电脑本周期是否在线（它给 wz，同样不锁头）
+
+		/* CH5 → PC14/PE9：>+25% 两路高（PC14=1）；<-25% PC14 低、PE9 高；中位/丢信号都低 */
+		CH5_UpdateOutputs();
 
 		if (sbus_failsafe_status != 0u || (HAL_GetTick() - sbus_last_tick) > 100u)
 		{
@@ -1271,10 +1361,16 @@ void App_SBUS_Chassis(void *argument)
 			if ((ch3_axis != 0.0f) || (nuc_online != 0u))
 			{
 				/* 正在手动顺逆旋转（CH[3]）或小电脑直接给 wz：都不用陀螺仪、不做锁头（开环）。
-				 * 基准持续跟随当前朝向，所以松手（拨回中位）时就锁在这个新朝向上，不会弹回。 */
+				 * 基准持续跟随当前朝向，所以松手（拨回中位）时就锁在这个新朝向上，不会弹回。
+				 * 注意：这里不碰 s_yaw_dir —— 锁头方向只由闭环自己判定，
+				 *       CH[3] 怎么转都不会改变锁头方向。 */
 				s_yaw_base = heading;
 				sbus_chassis.target_yaw = heading;
 				yaw_hold_on = 0u;
+
+				/* 手动旋转期间重置方向兜底检查：这段时间误差没有意义 */
+				s_dir_err  = 0.0f;
+				s_dir_tick = 0u;
 			}
 			else
 			{
@@ -1291,11 +1387,48 @@ void App_SBUS_Chassis(void *argument)
 				sbus_chassis.target_yaw = s_yaw_base;
 #endif
 				yaw_hold_on = 1u;
+
+				/* 反馈卡死保护（治"一直转、停不下来"的另一种情况：航向根本没更新）：
+				 * 锁头开着、偏差 > 3°，但航向 400ms 一个数都不变 —— 说明陀螺仪掉线/解析停更/
+				 * 车身被卡住，锁头环看到的是一个永远消不掉的误差，会一直朝一个方向推。
+				 * 这时放弃锁头（Vw 回到开环 = 0），宁可停住不要自旋。 */
+				if (fabsf(heading - s_head_last) > 0.02f)
+				{
+					s_head_last = heading;
+					s_head_tick = HAL_GetTick();
+				}
+				else if ((fabsf(sbus_chassis.target_yaw - heading) > 3.0f) &&
+				         ((HAL_GetTick() - s_head_tick) > 400u))
+				{
+					yaw_hold_on = 0u;
+				}
+
+				/* 方向兜底（锁头方向反了时不能"越锁越转"）：
+				 * 每 500ms 抽查一次 |误差|；车确实在转（陀螺 >11.5°/s ≈0.2 rad/s）
+				 * 但误差还在变大 → 反馈方向反了，翻一次方向（一个上电周期最多 2 次）。
+				 * 只看闭环自己的表现，和 CH[3] 无关；YAW_DIR_FIXED 固定了方向就不翻。 */
+				if ((YAW_DIR_FIXED == 0) &&
+				    ((s_dir_tick == 0u) || ((HAL_GetTick() - s_dir_tick) >= 500u)))
+				{
+					float e_abs = fabsf(sbus_chassis.target_yaw - heading);
+
+					if ((s_dir_tick != 0u) && (s_dir_flips < 2u) &&
+					    (fabsf(hi14.gyro[2]) > 11.5f) &&
+					    (e_abs > 12.0f) && (e_abs > s_dir_err + 8.0f))
+					{
+						s_yaw_dir = -s_yaw_dir;
+						s_dir_flips++;
+					}
+					s_dir_err  = e_abs;
+					s_dir_tick = HAL_GetTick();
+				}
 			}
 
 			sbus_chassis.current_yaw = heading;
 			/* 车身 yaw 轴角速度（rad/s，与 current_yaw 同向）：给 yaw 环"陀螺门控积分"用 */
 			sbus_chassis.gyro_z = hi14.gyro[2] * ANGLE_PI * CHASSIS_YAW_SIGN;
+			/* 锁头方向（手动旋转时学到的）传给 yaw 环：只改环的反馈方向 */
+			sbus_chassis.yaw_dir = s_yaw_dir;
 		}
 		else
 		{
@@ -1327,24 +1460,38 @@ void App_SBUS_Chassis(void *argument)
 
 		(void)osMessageQueuePut(Chassis_To_CanHandle, &motor, 0, 0);
 
-		/* ---- 两颗 P630（驱动 M2006，CAN1，ID 5、6）：每 10ms（5 拍）CH[1] 控角度环 ---- */
+		/* ---- 两颗 P630（驱动 M2006-P36，CAN1，ID 5、6）：每 10ms（5 拍）CH[1] 当开关 ---- */
 #if P630_ENABLE
 		if (++s_p630_div >= 5u)
 		{
-			float ang = SBUS_Axis(P630_CH) / CHASSIS_INPUT_MAX * P630_ANGLE_MAX_DEG;
+			uint32_t p630_now = HAL_GetTick();
+			uint8_t run = 0u;
+			int16_t cur;
 			uint8_t k;
 
 			s_p630_div = 0u;
 
+			/* CH[1] 当开关：拨到设定的一侧才转；SBUS 丢信号/超时一律不转 */
+			if ((sbus_failsafe_status == 0u) &&
+			    ((p630_now - sbus_last_tick) <= 100u))
+			{
+#if (P630_RUN_ACTIVE_HIGH != 0)
+				run = (CH[1] > P630_RUN_THRESH) ? 1u : 0u;
+#else
+				run = (CH[1] < (2000u - P630_RUN_THRESH)) ? 1u : 0u;
+#endif
+			}
+
+			/* 电流值（A → 原始计数）；转/不转只切换这个值，不走速度环 */
+			cur = (run != 0u) ? (int16_t)(P630_CURRENT_A * P630_CURRENT_PER_A) : (int16_t)0;
+
 			for (k = 0u; k < P630_NUM; k++)
 			{
-				DJI_C620_SetAngleDeg(&p630[k], ang);
-				if (DJI_C620_AngleReady(&p630[k]) != 0u)
-				{
-					DJI_C620_AngleControl(&p630[k]);   // 角度环 → 速度环 → 电流
-				}
+				P630_CheckTimeout(&p630[k], p630_now);
+				P630_SetRawCurrent(&p630[k], (int16_t)(s_p630_dir[k] * cur));
+				P630_Control(&p630[k]);            // RAW 模式：只做在线/超时保护
 			}
-			DJI_C620_SendCurrent5_8(s_p630_grp);       // 一帧 0x1FF 带两颗
+			P630_SendAll(p630, P630_NUM);          // 一帧 0x1FF 带两颗
 		}
 #endif
 
@@ -1368,14 +1515,14 @@ void App_SBUS_Chassis(void *argument)
 
 /* ---- 遥控器 CH[9] 选位（两档开关）----
  *   低位(≈200) → 位置 A：ID 0 = 0 点，ID 1 = 0 点
- *   高位(≈1800) → 位置 B：ID 0 = +1.0 rad，ID 1 = -0.55 rad
+ *   高位(≈1800) → 位置 B：ID 0 = +1.0 rad，ID 1 = -1.0 rad
  * 实现是"边沿触发"：只在开关状态变化时下发一次目标（不会每拍覆盖）。
  * 方向接反了就交换 A/B 两组数值即可。 */
 #define UNITREE_SEL_CH         CH[9]
 #define UNITREE_POS_A0         0.0f
-#define UNITREE_POS_A1         0.3f
+#define UNITREE_POS_A1         0.0f
 #define UNITREE_POS_B0         1.0f
-#define UNITREE_POS_B1        (-0.55f)
+#define UNITREE_POS_B1        (-0.88f)
 
 Unitree_GO_HandleTypeDef g_go_joint[UNITREE_JOINT_NUM];   // 三颗电机句柄（打印要用，非 static）
 volatile float g_go_kp[UNITREE_JOINT_NUM] = {UNITREE_JOINT_KP, UNITREE_JOINT_KP, UNITREE_JOINT_KP};
@@ -1423,6 +1570,108 @@ void Unitree_SetJointPos(uint8_t idx, float rad)
 float Unitree_GetJointPos(uint8_t idx)
 {
 	return (idx < UNITREE_JOINT_NUM) ? g_go_joint[idx].joint_pos : 0.0f;
+}
+
+/* ===== CH7 三档 → DM1 / 宇树 ID2 的位置 =====
+ *   上电时先把两台电机的位置记成 0 位：
+ *     DM1    → 第一帧反馈的位置（s_dm_base）
+ *     宇树 2 → Unitree_GO_SetZeroPosition()（UNITREE_ZERO_AT_BOOT）
+ *   上电后 5s 内不读遥控器，DM1 和宇树 ID2 都保持在 0 位；
+ *   5s 后才开始跟 CH7：
+ *     CH7 高位（>1200，约 +100%）→ 宇树 ID2 到 -80°，DM1 到 +30°
+ *     CH7 低位（< 800，约 -100%）→ 宇树 ID2 回 0 位，DM1 到 +110°
+ *     中位                      → 保持上一次的位置（不来回走）
+ *   SBUS 丢信号 / 超时 100ms    → DM1 回 0 位（宇树保持）
+ *
+ *   CH5 控 PC14/PE9 开关量（见 CH5_UpdateOutputs）。
+ *   方向反了改这两个符号/角度：
+ *     SEQ_UT2_HIGH_RAD ：宇树 +100 时的位置（-80°，负 = 顺时针）
+ *     SEQ_DM1_HIGH_RAD ：CH7=+100 时 DM1 的目标角（+30°）
+ *     SEQ_DM1_LOW_RAD  ：CH7=-100 时 DM1 的目标角（+110°）
+ */
+#define SEQ_CH                  CH[6]
+#define SEQ_HIGH_TH             1200u
+#define SEQ_LOW_TH              800u
+#define SEQ_START_DELAY_MS      5000u                /* 上电后先锁 0 位 5s，再读遥控器 */
+#define SEQ_DM1_HIGH_RAD        (30.0f * PI / 180.0f)  /* CH7=+100 时 DM1 的目标角：0 位 + 30° */
+#define SEQ_DM1_LOW_RAD         (110.0f * PI / 180.0f) /* CH7=-100 时 DM1 的目标角：0 位 + 110° */
+#define SEQ_UT2_ID              2u                   /* 宇树电机 ID = 2 */
+#define SEQ_UT2_HIGH_RAD        (-(80.0f * PI / 180.0f)) /* CH7=+100 时宇树 ID2 的位置：-80° */
+#define SEQ_SBUS_TIMEOUT_MS     100u                 /* 丢信号判定 */
+
+static float s_seq_offset;   /* DM1 相对上电零位的目标偏移（rad） */
+
+/**
+ * @brief CH7 位置映射（App_DM 里 5ms 调一次）
+ * @param now 当前毫秒
+ * @note  只负责算 DM1 偏移 + 下发宇树目标；DM1 的绝对目标由 App_DM 在就绪后
+ *        用 s_dm_base + s_seq_offset 算，所以 DM1 没就绪也不影响宇树这一步。
+ */
+static void DM1_SeqTask(uint32_t now)
+{
+	uint8_t sel = 0u;   /* 0=中位，1=高位(+100)，2=低位(-100) */
+	uint8_t sbus_ok;
+
+	/* ① 上电 5s 内：不读遥控器，两台都锁在 0 位 */
+	if (now < SEQ_START_DELAY_MS)
+	{
+		s_seq_offset = 0.0f;
+		Unitree_SetJointPos(SEQ_UT2_ID, 0.0f);
+		return;
+	}
+
+	sbus_ok = (uint8_t)((sbus_failsafe_status == 0u) &&
+	                    ((uint32_t)(now - sbus_last_tick) <= SEQ_SBUS_TIMEOUT_MS));
+	if (sbus_ok == 0u)
+	{
+		/* 丢信号：DM1 回 0 位，宇树保持不动 */
+		s_seq_offset = 0.0f;
+		return;
+	}
+
+	if (SEQ_CH > SEQ_HIGH_TH)     { sel = 1u; }
+	else if (SEQ_CH < SEQ_LOW_TH) { sel = 2u; }
+
+	if (sel == 1u)   /* 高位：宇树 -80°，DM1 +30° */
+	{
+		Unitree_SetJointPos(SEQ_UT2_ID, SEQ_UT2_HIGH_RAD);
+		s_seq_offset = SEQ_DM1_HIGH_RAD;
+	}
+	else if (sel == 2u)   /* 低位：宇树 0 位，DM1 +110° */
+	{
+		Unitree_SetJointPos(SEQ_UT2_ID, 0.0f);
+		s_seq_offset = SEQ_DM1_LOW_RAD;
+	}
+	/* 中位：保持上一次的目标 */
+}
+
+/* ===== CH6 手动控制 DM2：舵量 ±100% ↔ ±180° =====
+ *   中位（±2.5% 死区）→ 上电 0 位；+100% → 0 位 +180°；-100% → 0 位 -180°
+ *   SBUS 丢信号 / 超时 100ms → 回上电 0 位
+ *   通道、幅值改下面几个宏即可。
+ */
+#define DM2_MANUAL_CH           CH[5]    /* 第 6 路 */
+#define DM2_MANUAL_CENTER       1000
+#define DM2_MANUAL_MIN          200
+#define DM2_MANUAL_MAX          1800
+#define DM2_MANUAL_DEADBAND     20       /* ±2.5% 死区 */
+#define DM2_MANUAL_ANGLE_RAD    PI       /* ±180° = ±π */
+#define DM2_MANUAL_TIMEOUT_MS   100u
+
+/** @brief CH6 舵量 → -100~+100（%），中位死区返回 0。 */
+static float DM2_ManualPercent(void)
+{
+	int32_t v = (int32_t)DM2_MANUAL_CH;
+
+	if ((v > (DM2_MANUAL_CENTER - DM2_MANUAL_DEADBAND)) &&
+	    (v < (DM2_MANUAL_CENTER + DM2_MANUAL_DEADBAND)))
+	{
+		return 0.0f;
+	}
+	if (v < DM2_MANUAL_MIN) { v = DM2_MANUAL_MIN; }
+	if (v > DM2_MANUAL_MAX) { v = DM2_MANUAL_MAX; }
+
+	return ((float)(v - DM2_MANUAL_CENTER) / 800.0f) * 100.0f;
 }
 
 /* ===== 达妙 DM4310：和宇树关节一样的目标/角度/增益接口 ===== */
@@ -1498,6 +1747,10 @@ void App_DM(void *argument)
 
 		DM_BusRecovery(now);
 
+		/* CH7 位置映射：先算 DM1 偏移、下发宇树 ID2 目标（上电 5s 内都锁 0 位）。
+		 * 放在电机循环外面 → DM1 探测器没锁/没反馈时，宇树照样能按 CH7 走。 */
+		DM1_SeqTask(now);
+
 		for (dm = 0u; dm < DM_MOTOR_NUM; dm++)
 		{
 			DM4310_HandleTypeDef *m = &dm4310_motor[dm];
@@ -1507,6 +1760,19 @@ void App_DM(void *argument)
 
 			if (m->feedback.status > 1u)  { (void)DM4310_Clear_Error(m); }
 			if (m->feedback.status != 1u) { (void)DM4310_Enable(m); }
+
+			/* DM1 安全兜底：偏离上电零位 >200° 立刻失能并锁住（防止控制异常时一直转）。
+			 * 正常目标最大 140°，留 60° 余量；触发后需要重新上电才恢复。 */
+			if ((dm == 0u) && (s_dm_ready[dm] != 0u) &&
+			    (fabsf(m->feedback.pos_rad - s_dm_base[dm]) > (200.0f * PI / 180.0f)))
+			{
+				s_dm1_safety_trip = 1u;
+			}
+			if ((dm == 0u) && (s_dm1_safety_trip != 0u))
+			{
+				(void)DM4310_Disable(m);
+				continue;
+			}
 
 			/* 上电第一次收到反馈：当前位置记成基准和初始目标，避免使能瞬间甩出去 */
 			if ((s_dm_ready[dm] == 0u) && (m->feedback.initialized != 0u))
@@ -1522,6 +1788,26 @@ void App_DM(void *argument)
 #else
 				g_dm_target[dm] = s_dm_user_angle[dm];
 #endif
+			}
+
+			/* CH6 手动控制 DM2（CAN_ID 2）：±100% ↔ ±180°，丢信号回 0 位 */
+			if ((dm == 1u) && (s_dm_ready[dm] != 0u))
+			{
+				float pct = 0.0f;
+
+				if ((sbus_failsafe_status == 0u) &&
+				    ((uint32_t)(now - sbus_last_tick) <= DM2_MANUAL_TIMEOUT_MS))
+				{
+					pct = DM2_ManualPercent();
+				}
+				g_dm_target[dm] = s_dm_base[dm] + (pct / 100.0f) * DM2_MANUAL_ANGLE_RAD;
+			}
+
+			/* CH7 只接管 DM1（CAN_ID 1）：+100 → +30°；-100 → +110°。
+			 * 目标 = 上电零位 + 映射偏移（中位保持、丢信号回 0 位）。 */
+			if ((dm == 0u) && (s_dm_ready[dm] != 0u))
+			{
+				g_dm_target[dm] = s_dm_base[dm] + s_seq_offset;
 			}
 
 			(void)DM4310_SendPos(m, g_dm_target[dm], g_dm_speed[dm]);
@@ -1545,17 +1831,15 @@ void App_Unitree(void *argument)
 	}
 
 	/* 调参：位置刚度/阻尼（运行时改，不用重编译） */
-	Unitree_SetGains(0, 25.0f, 2.6f);   // ID 0
-	Unitree_SetGains(1, 25.0f, 2.6f);   // ID 1
-	Unitree_SetGains(2, 25.0f, 3.6f);    // ID 2
+	Unitree_SetGains(0, 60.0f, 5.0f);   // ID 0
+	Unitree_SetGains(1, 60.0f, 5.0f);   // ID 1
+	Unitree_SetGains(2, 21.0f, 10.0f);   // ID 2
 
 	/* 初始目标：位置 A（0 点）——之后由 CH[9] 切换 A/B */
 	Unitree_SetJointPos(0, UNITREE_POS_A0);
 	Unitree_SetJointPos(1, UNITREE_POS_A1);
 	// Unitree_SetJointPos(2, -1.5f);
-	Unitree_SetJointPos(2, 0.0f);
-	//4310：达妙由独立任务 App_DM 每 5ms 驱动；这里给目标即可
-	DM_SetJointPos(1, 0.0f);   /* 1 号（CAN_ID 2）→ 绝对 0 rad */
+	// Unitree_SetJointPos(2, 0.0f);
 	for (;;){
 
 		g_unitree_loop_cnt++;
@@ -1588,7 +1872,7 @@ void App_Unitree(void *argument)
 				}
 				else
 				{
-					Unitree_SetJointPos(0, UNITREE_POS_B0);   // 位置 B：1.0 / -0.55
+					Unitree_SetJointPos(0, UNITREE_POS_B0);   // 位置 B：
 					Unitree_SetJointPos(1, UNITREE_POS_B1);
 				}
 			}
@@ -1613,7 +1897,6 @@ void App_Unitree(void *argument)
 				}
 				continue;
 			}
-
 
 			/* ② 正常控制：MIT 模式（目标 / 速度 / kp / kd / 力矩）—— kp/kd 取运行时可改的数组 */
 			Unitree_GO_MITMode(m, g_unitree_joint_target[i], 0.0f,

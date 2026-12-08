@@ -95,4 +95,8 @@ extern volatile uint8_t sbus_footer;
 
 void SBUS_Process(const uint8_t *data, uint16_t size);
 
+/* 把 IMU 的 acc(G) / gyr(deg/s) 主动发给小电脑（USART10）。
+ * 内部是阻塞发送（约 2.34ms），只能在任务里调用，禁止在任何中断回调里调用。 */
+void imu_data_transmit_to_pc(float acc[3], float gyr[3]);
+
 #endif

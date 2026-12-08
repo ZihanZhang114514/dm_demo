@@ -150,6 +150,27 @@ void HI14485_ErrorCallback(void);
 /* 协议自适配 + Modbus 轮询状态机：陀螺仪任务里每 1~2ms 调一次 */
 void HI14485_Step(void);
 
+/*==============================================================================
+ * IMU 数据外发（给小电脑）用的"快照 + 标志"
+ *-------------------------------------------------------------------------------
+ * 解析发生在 USART2 中断里（优先级 5），而 HAL 时基 TIM6 是优先级 15，
+ * 所以中断里 HAL_GetTick() 不会递增 —— 在中断里调 HAL_UART_Transmit 的话，
+ * 它的超时参数永远不生效，一旦 TC 不来就是死循环（约 0.5s 后被 IWDG 复位）。
+ * 因此中断里只置标志，真正的串口发送放到 App_Gyro485 任务里做。
+ *
+ * 用法：
+ *   任务侧： if (g_imu_tx_req) { g_imu_tx_req = 0;
+ *                                taskENTER_CRITICAL();
+ *                                HI14485_TakeSnapshot(acc, gyr);
+ *                                taskEXIT_CRITICAL();
+ *                                ...发送... }
+ *============================================================================*/
+extern volatile uint8_t g_imu_tx_req;
+
+/* 取一份 acc/gyr 的一致副本。调用方负责用 taskENTER_CRITICAL() 保护，
+ * 否则可能在拷贝中途被新来的 IMU 帧改写（会取到半新半旧的 6 个数）。 */
+void HI14485_TakeSnapshot(float acc[3], float gyr[3]);
+
 /* CRC-16/XMODEM：二进制帧用（多项式 0x1021、初值 0、无反转、无最终异或） */
 uint16_t HI14485_Crc16(const uint8_t *data, uint16_t len);
 

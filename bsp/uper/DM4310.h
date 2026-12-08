@@ -15,9 +15,9 @@ typedef enum
  * 上电后依次用三种 ID 发“清错 + 使能 + 零输出”，哪种能收到回包就锁定哪种。 */
 #define DM4310_PROBE_STEP_MS     200u    /* 每种模式的试探窗口，ms */
 #define DM4310_PROBE_START_MS    500u    /* 上电后先等电机就绪再开始探测，ms */
-#define DM4310_VEL_POS_KP        2.0f    /* 纯速度模式软件位置环的 P（1/s） */
+#define DM4310_VEL_POS_KP        5.0f    /* 纯速度模式软件位置环的 P（1/s）；顶负载时加大 */
 #define DM4310_VEL_POS_KD        0.15f   /* 速度反馈阻尼（抑制来回摆） */
-#define DM4310_VEL_SLEW          0.05f   /* 每拍速度最多变化量 rad/s（≈5 rad/s²） */
+#define DM4310_VEL_SLEW          0.10f   /* 每拍速度最多变化量 rad/s（≈20 rad/s²，加速更快） */
 #define DM4310_DEFAULT_POS_KP    20.0f   /* MIT 模式位置刚度，N·m/rad */
 #define DM4310_DEFAULT_POS_KD    1.0f    /* MIT 模式速度阻尼，N·m·s/rad */
 

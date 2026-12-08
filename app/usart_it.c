@@ -60,8 +60,56 @@ uint8_t inf_cmd[6] = {0};
 
 volatile uint8_t is_send = 0;				//是否给小电脑发送了块的位置
 
+/* IMU 数据外发：分频系数（IMU 100Hz 采样 → 默认每 5 帧发一次 = 20Hz）
+ * 改小 = 发得更快（1 = 100Hz，占满 2.34ms×100 ≈ 23% 的任务时间，别这么干）
+ * 改大 = 发得更慢（10 = 10Hz） */
+#define IMU_TX_DECIM          5u
+
+/* IMU 外发统计（Keil Live Watch 里看 imu_tx_ok_cnt / imu_tx_drop_cnt） */
+volatile uint32_t imu_tx_ok_cnt   = 0;   /* 成功发出 */
+volatile uint32_t imu_tx_drop_cnt = 0;   /* 因 USART10 忙（回包 DMA 未完成）丢弃 */
+
 
 /*fuction-------------------------------------------------------------------*/
+
+/* -----------------------------------------------------------------------------
+ * IMU 数据外发：acc(G) + gyr(deg/s) → 小电脑（USART10）
+ *   tx_buf[0]      = 0xEF  帧头
+ *   tx_buf[1..12]  = acc x/y/z，3×float 小端
+ *   tx_buf[13..24] = gyr x/y/z，3×float 小端
+ *   tx_buf[25]     = 累加校验：tx_buf[0..24] 逐字节求和，取低 8 位
+ *   tx_buf[26]     = 0xFE  帧尾      共 27 字节
+ *
+ * 115200 8N1 下 27 字节约 2.34ms，所以超时给的 3ms。
+ * 本函数阻塞，只能在任务里调用 —— 绝不能在 USART2 中断回调里调用（会死锁）。
+ * -------------------------------------------------------------------------- */
+void imu_data_transmit_to_pc( float acc[3],           /* G */
+                             float gyr[3]          /* deg/s */)
+                                        
+{
+    /*向上位机发送IMU数据*/
+    uint8_t tx_buf[30];
+
+    // 发送帧头
+    tx_buf[0] = 0xEF;
+    // 发送x,y,z加速度
+    memcpy(&tx_buf[1],acc,3 * sizeof(float));
+    // 发送x,y,z角速度
+    memcpy(&tx_buf[13],gyr,3 * sizeof(float));
+    // 累加校验
+    tx_buf[25] = 0;
+    for(int i=0;i<25;i++)
+    {
+        tx_buf[25] += tx_buf[i];
+    }
+    // 发送帧尾
+    tx_buf[26] = 0xFE;
+    // 发送数据
+    HAL_UART_Transmit(&huart10, tx_buf, 27, 3);
+
+
+}
+
 
 static void SBUS_DecodeFrame(const uint8_t *frame)
 {
@@ -552,11 +600,48 @@ void App_Uart(void *argument)
  * -------------------------------------------------------------------------- */
 void App_Gyro485(void *argument)
 {
+	static uint32_t s_imu_decim = 0u;   /* IMU 外发分频计数 */
+
 	(void)argument;
 
 	for (;;)
 	{
 		HI14485_Step();     /* 协议自适配 + Modbus 轮询 */
+
+		/* IMU 数据外发给小电脑。
+		 * 中断里只置了 g_imu_tx_req，这里才真正发串口 —— 因为 HAL 时基 TIM6
+		 * 是优先级 15，在 USART2 中断（优先级 5）里 HAL_GetTick() 不递增，
+		 * 阻塞发送的超时会完全失效。 */
+		if (g_imu_tx_req != 0u)
+		{
+			g_imu_tx_req = 0u;
+
+			if (++s_imu_decim >= IMU_TX_DECIM)
+			{
+				float acc[3];
+				float gyr[3];
+
+				s_imu_decim = 0u;
+
+				/* 6 个 float 的拷贝必须原子，否则可能取到半新半旧的一组数 */
+				taskENTER_CRITICAL();
+				HI14485_TakeSnapshot(acc, gyr);
+				taskEXIT_CRITICAL();
+
+				/* USART10 和小电脑回包（Radar_SendValue 用 DMA）共用同一个句柄：
+				 * 它正忙就丢这一帧，别在这里干等，否则拖慢下面的 osDelay(2)。 */
+				if (huart10.gState == HAL_UART_STATE_READY)
+				{
+					imu_data_transmit_to_pc(acc, gyr);
+					imu_tx_ok_cnt++;
+				}
+				else
+				{
+					imu_tx_drop_cnt++;
+				}
+			}
+		}
+
 		osDelay(2);         /* 2ms 一轮：Modbus 10ms 周期、二进制流 100Hz 都够用 */
 	}
 }

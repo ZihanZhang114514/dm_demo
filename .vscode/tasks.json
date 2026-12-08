@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build (gcc)",
+      "detail": "arm-none-eabi-gcc 构建 → MDK-ARM/R1/R1.hex",
+      "type": "shell",
+      "command": "make",
+      "args": ["-C", "build/gcc", "-j8"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "flash (CMSIS-DAP)",
+      "detail": "把 MDK-ARM/R1/R1.hex 通过创芯工坊无线 DAP 烧进去",
+      "type": "shell",
+      "command": "~/.local/opt/icw-flash/flash.sh",
+      "args": ["${workspaceFolder}/MDK-ARM/R1/R1.hex"],
+      "dependsOn": "build (gcc)",
+      "problemMatcher": []
+    }
+  ]
+}

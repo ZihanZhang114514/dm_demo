@@ -36,6 +36,7 @@ float a = 0.001f;
 #define YAW_INT_LIMIT       0.25f    // 积分项上限（Vw）：够顶静摩擦，过大又会造成过冲
 
 static float s_err_yaw_prev = 0.0f;  // 上一次 yaw 误差（rad），用于判断过零
+static float s_yaw_dir_used = 1.0f;  // 上一次用的锁头方向（方向翻转时清积分）
 
 /* ===== yaw 环速率阻尼（用陀螺角速度当 D 项）=====
  * 为什么不用误差差分做 D：航向是 100Hz 更新、本环 500Hz，误差差分每 10ms 会打一个尖峰，
@@ -63,6 +64,7 @@ void Chassis_Init(Chassis_Data *chassis, float wheel_radius, float chassis_radiu
     /**  下面这两句是迫不得已  **/
     chassis->target_yaw = 180.0f; //
     chassis->current_yaw = 180.0f;
+    chassis->yaw_dir = 1.0f;      // 锁头方向默认正；app 层手动旋转一次后会自动纠正
 
     Chassis_Pid_Init();
 }
@@ -118,8 +120,22 @@ void Chassis_Control(Chassis_Data *chassis_data, Chassis_Mode_e chassis_mode,
     // 是否开启pid  这里一定要注意一下旋转方向的问题
     if (pid_flag)
     {
+        /* 锁头方向（app 层手动旋转时学出来的）：+1 = 正 Vw 让航向增大；-1 = 相反。
+         * 误差和阻尼都乘这个方向 → 不管陀螺仪/接线/坐标怎么定义，
+         * 环里永远是对的负反馈；而 current_yaw 本身不动，
+         * 所以坐标变换（-current_yaw）和遥测的符号都不受影响。 */
+        float ydir = (chassis_data->yaw_dir < 0.0f) ? -1.0f : 1.0f;
+
+        /* 方向翻转的那一拍清积分：旧积分是在相反方向上攒的，留着会把车顶一下 */
+        if (ydir != s_yaw_dir_used)
+        {
+            pid_w.iout = 0.0f;
+            s_err_yaw_prev = 0.0f;
+            s_yaw_dir_used = ydir;
+        }
+
         // 计算yaw角误差(这里面的target_yaw 以及 current_yaw 都是角度制  注意！！！)
-        chassis_data->err_yaw = (chassis_data->target_yaw - chassis_data->current_yaw) * ANGLE_PI; // 将误差转化为弧度制
+        chassis_data->err_yaw = ydir * (chassis_data->target_yaw - chassis_data->current_yaw) * ANGLE_PI; // 将误差转化为弧度制
         // yaw角误差归一化
         chassis_data->err_yaw = Limit_Max_Min(chassis_data->err_yaw);
 
@@ -157,14 +173,15 @@ void Chassis_Control(Chassis_Data *chassis_data, Chassis_Mode_e chassis_mode,
         }
 
         /* ② 速率阻尼（D 项用陀螺角速度，见文件头 YAW_RATE_KD 说明）——放在最后，
-         *    保证它对最终指令永远有话语权，能压住"余速 → 冲过头 → 再拉回"的快摆 */
+         *    保证它对最终指令永远有话语权，能压住"余速 → 冲过头 → 再拉回"的快摆。
+         *    方向同样乘 ydir：err 已经按方向取过反，阻尼必须跟着反，否则会变成"助跑"。 */
         {
             float damp = YAW_RATE_KD * chassis_data->gyro_z;
             if (damp > YAW_RATE_DAMP_MAX)
                 damp = YAW_RATE_DAMP_MAX;
             else if (damp < -YAW_RATE_DAMP_MAX)
                 damp = -YAW_RATE_DAMP_MAX;
-            chassis_data->target_world_velocity.Vw -= damp;
+            chassis_data->target_world_velocity.Vw -= ydir * damp;
         }
     }
     else

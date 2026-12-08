@@ -43,6 +43,10 @@ static uint8_t  s_bin_state;            /* 0=找5A 1=找A5 2=收长度 3=收数�
 static uint8_t  s_mb_buf[HI14485_MB_BUF_SIZE];
 static uint16_t s_mb_len;
 
+/* ---- 给小电脑外发用的 IMU 快照（中断写、任务读） ---- */
+volatile uint8_t g_imu_tx_req = 0u;   /* 1 = 有新快照等任务来取 */
+static float     s_imu_snap[6];       /* 0~2 = acc(x,y,z) G，3~5 = gyr(x,y,z) deg/s */
+
 /*------------------------------------------------------------------------------
  * 小工具
  *----------------------------------------------------------------------------*/
@@ -202,6 +206,37 @@ static void HI14485_AcceptYaw(float vendor_yaw_deg, uint8_t from_binary)
 }
 
 /*------------------------------------------------------------------------------
+ * IMU 快照发布（中断上下文调用，只搬 6 个 float + 置标志，微秒级）
+ *   绝对不要在这里调任何串口发送函数，原因见 gyro_HI14485.h 里的说明。
+ *----------------------------------------------------------------------------*/
+static void HI14485_PublishSnapshot(void)
+{
+    s_imu_snap[0] = hi14.acc[0];
+    s_imu_snap[1] = hi14.acc[1];
+    s_imu_snap[2] = hi14.acc[2];
+    s_imu_snap[3] = hi14.gyro[0];
+    s_imu_snap[4] = hi14.gyro[1];
+    s_imu_snap[5] = hi14.gyro[2];
+    g_imu_tx_req  = 1u;
+}
+
+/* 任务上下文：取一致副本（调用方负责临界区） */
+void HI14485_TakeSnapshot(float acc[3], float gyr[3])
+{
+    if ((acc == NULL) || (gyr == NULL))
+    {
+        return;
+    }
+
+    acc[0] = s_imu_snap[0];
+    acc[1] = s_imu_snap[1];
+    acc[2] = s_imu_snap[2];
+    gyr[0] = s_imu_snap[3];
+    gyr[1] = s_imu_snap[4];
+    gyr[2] = s_imu_snap[5];
+}
+
+/*------------------------------------------------------------------------------
  * 二进制帧（HI91）
  *   角速度/加速度单位与 CAN 版一致：deg/s、G；这里只取控制需要的量，
  *   气压(P) 和 system_time 暂时不落结构（HI14_Data 里没有对应字段）。
@@ -255,6 +290,8 @@ static void HI14485_Hi91Parse(const uint8_t *d, uint16_t n)
     hi14.yaw2   = HI14485_ReadF32(&d[56]) * HI14485_YAW_SIGN;
 
     HI14485_AcceptYaw(HI14485_ReadF32(&d[56]), 1u);
+
+    HI14485_PublishSnapshot();          /* 中断侧：只置标志，不在中断里发串口 */
 }
 
 /*------------------------------------------------------------------------------
@@ -285,6 +322,8 @@ static void HI14485_MbParse(const uint8_t *d, uint8_t n)
     hi14.temp    = (float)HI14485_ReadBE16(&d[24]) * 0.01f;
 
     HI14485_AcceptYaw((float)HI14485_ReadBE32(&d[20]) * 0.001f, 0u);
+
+    HI14485_PublishSnapshot();          /* 中断侧：只置标志，不在中断里发串口 */
 }
 
 static void HI14485_MbShift(uint16_t n)

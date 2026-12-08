@@ -66,6 +66,10 @@ typedef struct
     float gyro_z;      // 车身 yaw 轴角速度（rad/s，与 current_yaw 同向）——yaw 环"陀螺门控积分"用
                        // 由 app 层每周期从陀螺仪填入；不填时恒为 0（积分门控会一直允许累加，退化为原行为）
 
+    float yaw_dir;     // 锁头方向：+1 = 正 Vw 使航向增大（默认），-1 = 相反
+                       // 由 app 层在手动 CH3 旋转时自动学出来（app/fdcan_it.c），
+                       // 只影响 yaw 环的反馈方向，不影响 current_yaw/坐标变换/遥测
+
     float wheel_speed[4]; // 四轮速度       （最终发给can任务的数据）
     float steer_angle[4]; // 舵轮角度
 

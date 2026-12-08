@@ -5,6 +5,7 @@
 #include "main.h"
 #include "DJI_Transform_master.h"
 #include "DJI_C610.h"
+#include "P630.h"
 #include "config.h"
 #include "DM4310.h"
 
@@ -120,8 +121,8 @@ void  Unitree_SetGains(uint8_t idx, float kp, float kd);// 运行时改某一颗
 void  App_Unitree(void *argument);                      // 任务（freertos.c 里创建）
 
 
-/* CAN1 上的两颗 P630（驱动 M2006，C620 兼容协议，ID 5、6）：CH[1] 控角度环 */
+/* CAN1 上的两颗 P630（驱动 M2006-P36，P630 兼容协议，ID 5、6）：CH[1] 控位置 */
 #define P630_NUM   2
-extern DJI_C620_HandleTypeDef p630[P630_NUM];
+extern P630_HandleTypeDef p630[P630_NUM];
 
 #endif
